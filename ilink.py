@@ -17,7 +17,8 @@ Usage:
                                # keeps wake/alert/self-check (see AGENTS.md).
                                # --once runs a single round (smoke tests).
   ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
-  ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
+  ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token (paced; failures queue to outbox)
+  ilink.py outbox-flush        # resend queued proactive pushes (auto-runs after an inbound message refreshes the token)
   ilink.py typing <to> <start|stop>  # show/cancel the "typing..." indicator
   ilink.py warm-typing  # refresh cached typing tickets (no indicator shown)
   ilink.py send-image <to> <ctx> <path> [--key <id>]   # reply with an image
@@ -125,6 +126,33 @@ DELIVERY_PENDING_FILE = os.path.join(BRIDGE, "delivery_pending.json")  # message
 DELIVERY_PENDING_LOCK_FILE = os.path.join(BRIDGE, "delivery_pending.lock")  # inter-process lock for delivery_pending read-modify-write (round 4, M-12)
 DELIVERY_ECHO_TIMEOUT = 120  # seconds without an echo before a sent message is reported no_echo
 DELIVERY_PENDING_CAP = 200  # entries kept; oldest pruned first on write
+# Proactive-send outbox (2026-12-29): a proactive push that fails because
+# the cached context_token went stale ('prepare failed' after ~4.5h idle,
+# or after a burst of ~11 rapid pushes) used to be lost unless the caller
+# kept its own pending list and retried after the owner messaged again.
+# Failed pushes now land here and are flushed automatically when an
+# inbound owner message refreshes the context_token (see _poll_round).
+# Entries expire after OUTBOX_MAX_AGE_SECS so stale news is not delivered
+# a day late; attempts are capped so a permanently failing entry cannot
+# retry forever. The file holds message text: 0600, same as contacts.
+OUTBOX_FILE = os.path.join(BRIDGE, "outbox.json")
+OUTBOX_LOCK_FILE = os.path.join(BRIDGE, "outbox.lock")
+OUTBOX_FLUSH_LOCK_FILE = os.path.join(BRIDGE, "outbox-flush.lock")
+OUTBOX_MEDIA_DIR = os.path.join(BRIDGE, "outbox-media")
+OUTBOX_CAP = 100
+OUTBOX_MAX_ATTEMPTS = 5
+OUTBOX_MAX_AGE_SECS = 24 * 3600
+OUTBOX_MEDIA_COPY_CAP = 20 * 1024 * 1024  # copy queued media up to 20MB
+# Pacing between proactive sends (2026-12-29): bursts of back-to-back
+# pushes correlate with the context_token dying mid-batch. A small
+# cross-process minimum interval spreads a batch out; replies
+# (cmd_send) are not paced. Override/disable via env (0 = off).
+PROACTIVE_PACE_FILE = os.path.join(BRIDGE, "proactive-pace.json")
+PROACTIVE_PACE_LOCK_FILE = os.path.join(BRIDGE, "proactive-pace.lock")
+PROACTIVE_MIN_INTERVAL_DEFAULT = 1.5
+# Warn (but still try) when the cached context_token is older than this:
+# the observed stale point is ~4.5h after the last inbound message.
+CONTEXT_TOKEN_AGING_DEFAULT_SECS = 4 * 3600
 QUOTE_CACHE_FILE = os.path.join(BRIDGE, "quote_cache.json")  # msg_id -> quoted original {text, kind, from, at, media_path?}; plus svr_id -> msg_id
 QUOTE_CACHE_LOCK_FILE = os.path.join(BRIDGE, "quote_cache.lock")  # inter-process lock for cache read-modify-write
 QUOTE_CACHE_TTL = 30 * 86400  # quoted originals older than this are pruned on write (mirrors official text retention)
@@ -3819,6 +3847,10 @@ def _poll_round():
         # cache) and refresh on the next inbound message.
         try:
             _contacts_merge(contacts_updates)
+            # The inbound message just refreshed the context_token:
+            # any proactive pushes queued while it was stale can go
+            # out now, without waiting for the caller's next retry.
+            _maybe_flush_outbox_async()
         except Exception as e:
             print(f"CONTACTS_MERGE_FAILED:{type(e).__name__}: {e}",
                   file=sys.stderr)
@@ -4735,8 +4767,296 @@ def _validate_send_text(text):
     return None
 
 
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _pace_proactive_send():
+    """Enforce a minimum interval between proactive sends, across
+    processes (each push is usually its own ilink.py invocation, so an
+    in-process sleep would not pace a batch). Best-effort: any failure
+    here must never block or fail the send itself."""
+    interval = _env_float("ILINK_PROACTIVE_MIN_INTERVAL_SECS",
+                          PROACTIVE_MIN_INTERVAL_DEFAULT)
+    if interval <= 0:
+        return
+    fd = None
+    try:
+        if fcntl is not None:
+            fd = os.open(PROACTIVE_PACE_LOCK_FILE,
+                         os.O_CREAT | os.O_RDWR, 0o600)
+            if not _flock_with_timeout(fd, timeout=30):
+                return
+        last = 0.0
+        try:
+            with open(PROACTIVE_PACE_FILE) as f:
+                last = float(json.load(f).get("last_send_at", 0))
+        except Exception:
+            last = 0.0
+        wait = last + interval - time.time()
+        if wait > 0:
+            time.sleep(min(wait, 10))
+        _atomic_write(PROACTIVE_PACE_FILE,
+                      lambda f: json.dump({"last_send_at": time.time()}, f))
+    except Exception:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            os.close(fd)
+
+
+def _context_token_age(entry):
+    """Seconds since this contact's context_token was refreshed by an
+    inbound message, or None when unknown (old contacts entries)."""
+    try:
+        updated = int((entry or {}).get("updated_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not updated:
+        return None
+    return max(0, int(time.time()) - updated)
+
+
+def _warn_if_context_token_aging(entry):
+    """Print a machine-readable warning when the cached context_token
+    is near/past the observed ~4.5h stale point. The send still runs:
+    the tokenless retry sometimes rescues it, and a failure now lands
+    in the outbox instead of being lost."""
+    age = _context_token_age(entry)
+    threshold = _env_float("ILINK_CONTEXT_TOKEN_AGING_SECS",
+                           CONTEXT_TOKEN_AGING_DEFAULT_SECS)
+    if age is not None and threshold > 0 and age >= threshold:
+        print(f"CONTEXT_TOKEN_AGING:age_secs={age} "
+              f"(push may fail with 'prepare failed' until the owner "
+              f"sends any WeChat message)", flush=True)
+    return age
+
+
+@contextlib.contextmanager
+def _outbox_lock():
+    fd = None
+    if fcntl is not None:
+        try:
+            fd = os.open(OUTBOX_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except Exception:
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _load_outbox():
+    try:
+        with open(OUTBOX_FILE) as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [e for e in data if isinstance(e, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _save_outbox(entries):
+    _atomic_write(OUTBOX_FILE,
+                  lambda f: json.dump(entries, f, ensure_ascii=False))
+
+
+def _outbox_copy_media(entry_id, path):
+    """Copy queued media into the data dir so a /tmp cleanup cannot
+    orphan the entry before the flush. Returns the path to store."""
+    try:
+        if os.path.getsize(path) > OUTBOX_MEDIA_COPY_CAP:
+            return path
+        os.makedirs(OUTBOX_MEDIA_DIR, mode=0o700, exist_ok=True)
+        dst = os.path.join(
+            OUTBOX_MEDIA_DIR,
+            f"{entry_id}-{os.path.basename(path) or 'media'}")
+        with open(path, "rb") as src, open(dst, "wb") as out:
+            out.write(src.read())
+        os.chmod(dst, 0o600)
+        return dst
+    except Exception:
+        return path
+
+
+def _queue_proactive_failure(fields, error, outbox_id=None):
+    """Record a failed proactive push in the outbox for automatic
+    resend once the context_token refreshes. Prints PROACTIVE_QUEUED
+    (or a dropped/full marker) and never raises: queueing must not
+    mask the original failure the caller is about to report."""
+    try:
+        now = int(time.time())
+        with _outbox_lock():
+            entries = _load_outbox()
+            if outbox_id:
+                for e in entries:
+                    if e.get("id") == outbox_id:
+                        e["attempts"] = int(e.get("attempts") or 0) + 1
+                        e["last_error"] = str(error)[:200]
+                        e["last_attempt_at"] = now
+                        if e["attempts"] >= OUTBOX_MAX_ATTEMPTS:
+                            entries.remove(e)
+                            _save_outbox(entries)
+                            print(f"PROACTIVE_QUEUE_DROPPED:{outbox_id} "
+                                  f"(attempts exhausted)", flush=True)
+                        else:
+                            _save_outbox(entries)
+                            print(f"PROACTIVE_QUEUED:{outbox_id} "
+                                  f"(attempt {e['attempts']}/"
+                                  f"{OUTBOX_MAX_ATTEMPTS})", flush=True)
+                        return
+                # Entry vanished (flushed/dropped concurrently): fall
+                # through and re-queue as new below.
+            key = fields.get("key")
+            if key:
+                for e in entries:
+                    if e.get("key") == key:
+                        print(f"PROACTIVE_QUEUED:{e.get('id')} "
+                              f"(already queued)", flush=True)
+                        return
+            if len(entries) >= OUTBOX_CAP:
+                print("PROACTIVE_QUEUE_FULL:not queued", flush=True)
+                return
+            entry_id = secrets.token_hex(8)
+            entry = dict(fields)
+            entry.update({
+                "id": entry_id,
+                # A generated key makes flush retries reuse one
+                # client_id, so the server dedupes a resend.
+                "key": key or f"outbox:{entry_id}",
+                "attempts": 1,
+                "enqueued_at": now,
+                "last_attempt_at": now,
+                "last_error": str(error)[:200],
+            })
+            if entry.get("kind") == "media" and entry.get("path"):
+                entry["path"] = _outbox_copy_media(entry_id, entry["path"])
+            entries.append(entry)
+            _save_outbox(entries)
+            print(f"PROACTIVE_QUEUED:{entry_id} (will resend after the "
+                  f"owner's next WeChat message refreshes the channel)",
+                  flush=True)
+    except Exception as e:
+        print(f"PROACTIVE_QUEUE_ERROR:{type(e).__name__}", flush=True)
+
+
+def _outbox_remove(entry_id):
+    try:
+        with _outbox_lock():
+            entries = _load_outbox()
+            kept = []
+            for e in entries:
+                if e.get("id") == entry_id:
+                    path = e.get("path") or ""
+                    if path.startswith(OUTBOX_MEDIA_DIR):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                else:
+                    kept.append(e)
+            if len(kept) != len(entries):
+                _save_outbox(kept)
+    except Exception:
+        pass
+
+
+def cmd_outbox_flush(limit=5):
+    """Resend queued proactive pushes (oldest first, paced by the
+    normal proactive path). Triggered automatically after an inbound
+    message refreshes the context_token; also runnable by hand.
+    Exit 0 when the queue drained (or was empty/busy), 1 when entries
+    remain. Entries older than OUTBOX_MAX_AGE_SECS are dropped, not
+    delivered late."""
+    fd = None
+    if fcntl is not None:
+        try:
+            fd = os.open(OUTBOX_FLUSH_LOCK_FILE,
+                         os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("OUTBOX_FLUSH_BUSY")
+            if fd is not None:
+                os.close(fd)
+            return 0
+        except Exception:
+            fd = None
+    sent = 0
+    try:
+        now = int(time.time())
+        entries = sorted(_load_outbox(),
+                         key=lambda e: e.get("enqueued_at") or 0)
+        for entry in entries[:limit]:
+            entry_id = entry.get("id")
+            if now - int(entry.get("enqueued_at") or now) \
+                    > OUTBOX_MAX_AGE_SECS:
+                _outbox_remove(entry_id)
+                print(f"OUTBOX_DROPPED_EXPIRED:{entry_id}")
+                continue
+            if entry.get("kind") == "media":
+                code = cmd_proactive_media(
+                    entry.get("to"), entry.get("path"),
+                    int(entry.get("media_type") or 4),
+                    int(entry.get("playtime_ms") or 0),
+                    key=entry.get("key"), _outbox_id=entry_id)
+            else:
+                code = cmd_proactive(entry.get("to"), entry.get("text"),
+                                     key=entry.get("key"),
+                                     _outbox_id=entry_id)
+            if code == 0:
+                _outbox_remove(entry_id)
+                sent += 1
+            else:
+                # Channel still stale: stop the batch instead of
+                # burning attempts on every queued entry.
+                break
+        remaining = len(_load_outbox())
+        print(f"OUTBOX_FLUSH_DONE:sent={sent} remaining={remaining}")
+        return 0 if remaining == 0 else 1
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            os.close(fd)
+
+
+def _maybe_flush_outbox_async():
+    """After an inbound message refreshes the context_token, flush the
+    outbox in a detached child so the poll round is not blocked by
+    media uploads. No-op when the queue is empty or disabled."""
+    if os.environ.get("ILINK_OUTBOX_AUTOFLUSH", "1") == "0":
+        return
+    try:
+        if not _load_outbox():
+            return
+        import subprocess
+        env = dict(os.environ)
+        env["ILINK_DATA_DIR"] = BRIDGE
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "outbox-flush"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    except Exception:
+        pass
+
+
 @_keyed_send_locked
-def cmd_proactive(to_user_id, text, key=None):
+def cmd_proactive(to_user_id, text, key=None, _outbox_id=None):
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。
     Trust boundary (review 2026-12-15, round 4, L-02): this command
     does NOT check whether to_user_id is an owner. No recipient
@@ -4791,10 +5111,16 @@ def cmd_proactive(to_user_id, text, key=None):
     else:
         client_id = f"muse-wechat-{secrets.token_hex(16)}"
     contacts = load_contacts()
-    ctx = (contacts.get(to_user_id) or {}).get("context_token")
+    contact_entry = contacts.get(to_user_id) or {}
+    ctx = contact_entry.get("context_token")
     if not ctx:
         print("NO_CONTEXT_TOKEN")
+        _queue_proactive_failure(
+            {"to": to_user_id, "kind": "text", "text": text, "key": key},
+            "no_context_token", _outbox_id)
         return 1
+    _warn_if_context_token_aging(contact_entry)
+    _pace_proactive_send()
     try:
         t0 = time.time()
         data = _send_with_network_retry(
@@ -4803,6 +5129,9 @@ def cmd_proactive(to_user_id, text, key=None):
             "proactive", to_user_id, client_id)
     except Exception as e:
         print(f"SEND_ERROR:{e}")
+        _queue_proactive_failure(
+            {"to": to_user_id, "kind": "text", "text": text, "key": key},
+            f"send_error:{type(e).__name__}", _outbox_id)
         return 1
     outcome = _classify_send_response(data, require_message_id=True)
     retry = _proactive_needs_tokenless_retry(data, require_message_id=True)
@@ -4811,6 +5140,9 @@ def cmd_proactive(to_user_id, text, key=None):
                 else ("app_error" if retry or outcome != "ok" else "ok"),
                 elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
     if outcome == "token_expired":
+        _queue_proactive_failure(
+            {"to": to_user_id, "kind": "text", "text": text, "key": key},
+            "token_expired", _outbox_id)
         return _report_token_status()
     if retry:
         # context_token 可能过期，去掉 token 重试一次. H-07: a first
@@ -4818,6 +5150,7 @@ def cmd_proactive(to_user_id, text, key=None):
         # predicate returns False for it, so it is treated as
         # delivered below instead of being retried blindly.
         print(f"RETRY_WITHOUT_TOKEN:{str(data.get('errmsg', '') if isinstance(data, dict) else '')[:80]}", flush=True)
+        time.sleep(1)  # brief pause: instant retries hit the same stale window
         try:
             t0 = time.time()
             data = _send_raw(to_user_id, None, text, token, client_id=client_id)
@@ -4825,14 +5158,30 @@ def cmd_proactive(to_user_id, text, key=None):
             _audit_send("proactive", to_user_id, client_id, "exception",
                         error=type(e).__name__, attempt=2)
             print(f"SEND_ERROR:{e}")
+            _queue_proactive_failure(
+                {"to": to_user_id, "kind": "text", "text": text,
+                 "key": key},
+                f"send_error:{type(e).__name__}", _outbox_id)
             return 1
         outcome2 = _classify_send_response(data, require_message_id=True)
         _audit_send("proactive", to_user_id, client_id, outcome2,
                     elapsed_ms=int((time.time() - t0) * 1000), attempt=2)
         if outcome2 == "token_expired":
+            _queue_proactive_failure(
+                {"to": to_user_id, "kind": "text", "text": text,
+                 "key": key},
+                "token_expired", _outbox_id)
             return _report_token_status()
         if outcome2 != "ok":
-            print(f"PROACTIVE_FAILED:{str(data)[:200]}")
+            # The stale-context_token signature: both the cached-token
+            # attempt and the tokenless retry failed. Queue it; the
+            # next inbound owner message refreshes the token and the
+            # outbox flush resends automatically.
+            print(f"PROACTIVE_FAILED:context_token_stale:{str(data)[:160]}")
+            _queue_proactive_failure(
+                {"to": to_user_id, "kind": "text", "text": text,
+                 "key": key},
+                "context_token_stale", _outbox_id)
             return 1
     elif outcome != "ok":
         # Permanent application error (non-zero code): no tokenless
@@ -6139,7 +6488,8 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
 
 
 @_keyed_send_locked
-def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
+def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None,
+                        _outbox_id=None):
     """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
     s = load_session()
     token = s.get("bot_token")
@@ -6175,10 +6525,17 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
             print("SEND_ALREADY_SENT")
             return 0
     contacts = load_contacts()
-    ctx = (contacts.get(to_user_id) or {}).get("context_token")
+    contact_entry = contacts.get(to_user_id) or {}
+    ctx = contact_entry.get("context_token")
+    _outbox_fields = {"to": to_user_id, "kind": "media", "path": path,
+                      "media_type": media_type,
+                      "playtime_ms": playtime_ms, "key": key}
     if not ctx:
         print("NO_CONTEXT_TOKEN")
+        _queue_proactive_failure(_outbox_fields, "no_context_token",
+                                 _outbox_id)
         return 1
+    _warn_if_context_token_aging(contact_entry)
     if not key:
         client_id = f"muse-wechat-{secrets.token_hex(16)}"
     try:
@@ -6212,6 +6569,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     # network failure on the SEND step retries once with the same
     # client_id and the already-uploaded item — the upload is not
     # redone.
+    _pace_proactive_send()
     try:
         up = _upload_media(to_user_id, data, media_type, token)
         item = _media_item(path, up, media_type, playtime_ms)
@@ -6219,6 +6577,8 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
         _audit_send("media", to_user_id, client_id, "exception",
                     error=type(e).__name__, attempt=1)
         print(f"SEND_ERROR:{e}")
+        _queue_proactive_failure(
+            _outbox_fields, f"upload_error:{type(e).__name__}", _outbox_id)
         return 1
     try:
         t0 = time.time()
@@ -6228,6 +6588,8 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
             "media", to_user_id, client_id)
     except Exception as e:
         print(f"SEND_ERROR:{e}")
+        _queue_proactive_failure(
+            _outbox_fields, f"send_error:{type(e).__name__}", _outbox_id)
         return 1
     outcome = _classify_send_response(data_resp, require_message_id=True)
     retry = _proactive_needs_tokenless_retry(data_resp,
@@ -6237,10 +6599,13 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
                 else ("app_error" if retry or outcome != "ok" else "ok"),
                 elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
     if outcome == "token_expired":
+        _queue_proactive_failure(_outbox_fields, "token_expired",
+                                 _outbox_id)
         return _report_token_status()
     if retry:
         # H-07 (via the predicate): a first response carrying a
         # message_id never reaches here — it is treated as delivered.
+        time.sleep(1)  # brief pause, same as the text path
         try:
             t0 = time.time()
             data_resp = _send_item_raw(to_user_id, None, item, token,
@@ -6249,14 +6614,22 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
             _audit_send("media", to_user_id, client_id, "exception",
                         error=type(e).__name__, attempt=2)
             print(f"SEND_ERROR:{e}")
+            _queue_proactive_failure(
+                _outbox_fields, f"send_error:{type(e).__name__}",
+                _outbox_id)
             return 1
         outcome = _classify_send_response(data_resp, require_message_id=True)
         _audit_send("media", to_user_id, client_id, outcome,
                     elapsed_ms=int((time.time() - t0) * 1000), attempt=2)
         if outcome == "token_expired":
+            _queue_proactive_failure(_outbox_fields, "token_expired",
+                                     _outbox_id)
             return _report_token_status()
         if outcome != "ok":
-            print(f"PROACTIVE_FAILED:{str(data_resp)[:200]}")
+            print(f"PROACTIVE_FAILED:context_token_stale:"
+                  f"{str(data_resp)[:160]}")
+            _queue_proactive_failure(_outbox_fields,
+                                     "context_token_stale", _outbox_id)
             return 1
     elif outcome != "ok":
         # Permanent application error (non-zero code): no tokenless
@@ -6444,6 +6817,28 @@ def cmd_health(offline=False):
                 warnings.append(f"probe failed (network?): {type(e).__name__}")
     elif token:
         lines.append("probe: skipped (--offline)")
+
+    # Context-token freshness + proactive outbox: health used to say OK
+    # while the cached context_token was already stale and pushes were
+    # failing with 'prepare failed'. Surface both so the operator can
+    # tell "logged in" apart from "can actually push right now".
+    if owner:
+        _age = _context_token_age(load_contacts().get(owner) or {})
+        if _age is None:
+            lines.append("context_token: age unknown (no inbound "
+                         "message recorded)")
+        else:
+            lines.append(f"context_token: refreshed {_fmt_age(_age)} ago")
+            if _age >= _env_float("ILINK_CONTEXT_TOKEN_AGING_SECS",
+                                  CONTEXT_TOKEN_AGING_DEFAULT_SECS):
+                warnings.append(
+                    f"context_token is {_fmt_age(_age)} old — proactive "
+                    f"pushes may fail until the owner sends any WeChat "
+                    f"message (queued pushes resend automatically then)")
+    _outbox_n = len(_load_outbox())
+    if _outbox_n:
+        lines.append(f"outbox: {_outbox_n} proactive push(es) queued "
+                     f"for resend")
 
     # Message queue (hook state dir — same canonical variable and default
     # as the example hook script; ILINK_HOOK_STATE is a legacy alias)
@@ -7531,6 +7926,8 @@ def main(argv):
         return cmd_bind(secs, force="--force" in argv[2:])
     if cmd == "poll":
         return cmd_poll()
+    if cmd == "outbox-flush":
+        return cmd_outbox_flush()
     if cmd == "commit":
         return cmd_commit()
     if cmd == "fetch-media":
